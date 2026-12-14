@@ -990,6 +990,7 @@ class CallOrchestrator(
         // the payload type the server named in its SDP as well as our own 101.
         val dtmfPt = activeSipCall?.telephoneEventPt ?: RtpPacket.PT_TELEPHONE_EVENT
         session.telephoneEventPts = setOf(dtmfPt, RtpPacket.PT_TELEPHONE_EVENT)
+        session.telephoneEventTxPt = dtmfPt
         session.dtmfDetector = DtmfDetector(
             onBegin = { digit -> GsmCallManager.dtmfRelay.begin(digit) },
             onEnd = { digit, _ -> GsmCallManager.dtmfRelay.end(digit) }
@@ -1048,6 +1049,9 @@ class CallOrchestrator(
             }
             override fun onRtpStats(stats: String) {
                 listener?.onRtpStats(stats)
+            }
+            override fun onDtmfDetected(digit: Char) {
+                activeSipCall?.sendDtmfInfo(digit)
             }
         }
         // Published before start() so a teardown arriving mid-setup can find

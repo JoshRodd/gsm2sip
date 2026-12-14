@@ -543,6 +543,29 @@ object SipBuilder {
         append("Content-Length: 0\r\n\r\n")
     }
 
+    /** In-dialog INFO carrying one key press (the de facto dtmf-relay body). */
+    fun infoDtmf(
+        targetUri: String,
+        fromHeader: String?, toHeader: String?,
+        callId: String?, cseq: Int,
+        username: String, localIp: String, localPort: Int,
+        digit: Char, durationMs: Int
+    ): String = buildString {
+        val body = "Signal=$digit\r\nDuration=$durationMs\r\n"
+        append("INFO $targetUri SIP/2.0\r\n")
+        append("Via: SIP/2.0/$transport $localIp:$localPort;branch=${branch()};rport\r\n")
+        append("Max-Forwards: 70\r\n")
+        append("User-Agent: $userAgent\r\n")
+        append("From: $fromHeader\r\n")
+        append("To: $toHeader\r\n")
+        append("Call-ID: $callId\r\n")
+        append("CSeq: $cseq INFO\r\n")
+        append("Contact: <sip:$username@$localIp:$localPort$contactParam>\r\n")
+        append("Content-Type: application/dtmf-relay\r\n")
+        append("Content-Length: ${body.length}\r\n\r\n")
+        append(body)
+    }
+
     fun cancel(
         targetUri: String,
         viaHeader: String?, fromHeader: String?, toHeader: String?,

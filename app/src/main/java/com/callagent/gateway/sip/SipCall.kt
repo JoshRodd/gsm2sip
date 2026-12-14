@@ -125,6 +125,16 @@ class SipCall(
 
         when {
             // 200 OK to our INVITE
+            // Answers to our own INFO (a key press sent as SIP INFO).  Kept
+            // away from the branches below: a server that rejects INFO must
+            // not take the call down with it.
+            msg.isResponse && msg.cseq?.contains("INFO") == true -> {
+                if ((msg.statusCode ?: 0) >= 300) {
+                    Log.w(TAG, "INFO DTMF rejected with ${msg.statusCode} for call $callId")
+                }
+                return true
+            }
+
             msg.isResponse && msg.statusCode == 200 && msg.cseq?.contains("INVITE") == true -> {
                 remoteTag = msg.toTag
                 toHeader = msg.to
@@ -436,6 +446,26 @@ class SipCall(
         sipClient.sendResponse(ack, remoteContactAddress ?: sipClient.serverAddress)
         Log.d(TAG, "Sent ACK for call $callId (CSeq: $cseq)")
     }
+
+    /**
+     * Send one of the caller's key presses to the SIP side as an in-dialog
+     * INFO.  Only once the call is up; the headers go the same way round as
+     * for BYE.
+     */
+    fun sendDtmfInfo(digit: Char, durationMs: Int = 160) {
+        if (state != State.ANSWERED) return
+        val uri = remoteContactUri ?: "sip:${sipClient.serverDomain}:${sipClient.serverPort}"
+        val from = if (direction == Direction.INBOUND) toHeader else fromHeader
+        val to = if (direction == Direction.INBOUND) fromHeader else toHeader
+        val info = SipBuilder.infoDtmf(
+            uri, from, to, callId, localCseq++,
+            sipClient.username, sipClient.publicIp, sipClient.localPort,
+            digit, durationMs
+        )
+        sipClient.sendResponse(info, remoteContactAddress ?: sipClient.serverAddress)
+        Log.i(TAG, "Sent INFO DTMF '$digit' for call $callId")
+    }
+
 
     /**
      * Terminate the call using the SIP method appropriate to its state.

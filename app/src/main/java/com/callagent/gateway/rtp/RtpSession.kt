@@ -243,6 +243,34 @@ class RtpSession(
     @Volatile var telephoneEventPts: Set<Int> = setOf(RtpPacket.PT_TELEPHONE_EVENT)
     /** Receives key presses from the SIP side; null drops them as before. */
     @Volatile var dtmfDetector: DtmfDetector? = null
+
+    /** The peer's telephone-event payload type, for digits we send. */
+    @Volatile var telephoneEventTxPt: Int = RtpPacket.PT_TELEPHONE_EVENT
+
+    // DTMF from the caller: found in the captured audio, sent as data.  All
+    // of this is touched only by the capture thread.
+    private var toneTracker: DtmfToneTracker? = null
+    private var toneTrackerRate = 0
+    private var eventDigit: Char? = null
+    private var eventTimestamp = 0L
+    private var eventDuration = 0
+    private var eventFirst = false
+    private var txDtmfDigits = 0
+    private var debugFrame = 0
+
+    // DTMF from the caller as the mobile network reports it (see ImsDtmf.kt).
+    // The log reader's thread queues digits; the capture thread sends them.
+    private var imsDtmf: ImsDtmfSource? = null
+    private val imsDigits = java.util.concurrent.ConcurrentLinkedQueue<Char>()
+    private var imsFramesLeft = 0          // frames of the network digit being sent
+    private var imsGapFrames = 0           // quiet frames owed before the next one
+    private var lastToneDigit: Char? = null
+    private var lastToneAt = 0L
+    private var lastImsDigit: Char? = null
+    private var lastImsAt = 0L
+    /** Set by the playback thread while what it is playing is itself DTMF. */
+    @Volatile private var playbackToneUntil = 0L
+    private var playbackToneDetector: DtmfFrameDetector? = null
     @Volatile var rxDtmfPackets = 0L
         private set
 
@@ -348,12 +376,18 @@ class RtpSession(
         fun onRtpError(error: String)
         fun onRtpTimeout() {}  // No RTP received for RTP_TIMEOUT_MS
         fun onRtpStats(stats: String) {}  // Periodic detailed stats
+        /** A key press found in the caller's audio, when DTMF goes out as SIP INFO. */
+        fun onDtmfDetected(digit: Char) {}
     }
 
     fun start() {
         if (running.getAndSet(true)) return
         stopNotified.set(false)
         Log.i(TAG, "Starting RTP session: local=$localPort remote=$remoteAddr:$remotePort pt=$payloadType")
+        if (dtmfMode != DTMF_INBAND) {
+            imsDigits.clear()
+            imsDtmf = ImsDtmfSource { imsDigits.add(it) }.also { it.start() }
+        }
 
         try {
             socket = DatagramSocket(null).apply {
@@ -1108,6 +1142,8 @@ class RtpSession(
         }
         // A key held at hang-up must not leave a tone queued on the GSM leg.
         try { dtmfDetector?.flush() } catch (_: Exception) {}
+        imsDtmf?.stop()
+        imsDtmf = null
 
         // Do this before waiting for AudioFlinger/AudioRecord threads.  On the
         // Pixel 4a an AudioTrack write can remain blocked while the old
@@ -1467,6 +1503,18 @@ class RtpSession(
             decayingPlaybackRms = (decayingPlaybackRms * 0.80).toInt()
         }
 
+        debugDtmfInject?.let { injectDebugTone(pcmBuf, read, it) }
+        if (relayDtmf(pcmBuf, read, defaultRemoteInet)) {
+            // Mute once detected.  As RFC 4733 the events stand in for the
+            // audio: no audio packet goes out, and the timestamp moves on as
+            // if one had.  Otherwise the frame goes out as silence.
+            if (dtmfMode == DTMF_RFC4733) {
+                txTimestamp += 160
+                return
+            }
+            java.util.Arrays.fill(pcmBuf, 0, read, 0.toByte())
+        }
+
         val shouldForward: Boolean
         if (profile.playbackLeaksIntoCapture &&
             decayingPlaybackRms > echoGateThreshold) {
@@ -1545,6 +1593,139 @@ class RtpSession(
         txSequence = (txSequence + 1) and 0xFFFF
         txPacketCount++
         txTimestamp += 160 // 20ms at 8000Hz RTP clock
+    }
+
+    /**
+     * Look for a key press in this captured frame and pass it on as data.
+     * Returns true while a confirmed digit is in progress and the setting is
+     * to mute it.  Nothing is delayed: the 40 ms it takes to be sure of a
+     * digit has already gone out as audio by the time this says so.
+     */
+    private fun relayDtmf(pcm: ByteArray, read: Int, defaultRemoteInet: InetAddress): Boolean {
+        val mode = dtmfMode
+        if (mode != DTMF_RFC4733 && mode != DTMF_INFO) return false
+        if (toneTrackerRate != captureRate) {
+            toneTracker = DtmfToneTracker(captureRate)
+            toneTrackerRate = captureRate
+        }
+        if (relayNetworkDigit(mode, defaultRemoteInet)) return false
+        val tracker = toneTracker ?: return false
+        // Where playback leaks into capture, a DTMF tone the SIP side is
+        // sending to the caller comes straight back: that is not the caller's
+        // key.  Only a tone in the playback counts — ordinary speech from the
+        // SIP side must not stop the caller's keys being heard.
+        val echo = profile.playbackLeaksIntoCapture && System.currentTimeMillis() < playbackToneUntil
+        val event = if (echo && tracker.active == null) null else tracker.feed(pcm, read)
+        when (event) {
+            is DtmfToneTracker.Event.Begin -> {
+                // The same key, already sent from the network's report.
+                if (event.digit == lastImsDigit && System.currentTimeMillis() - lastImsAt < SAME_KEY_MS) {
+                    return false
+                }
+                lastToneDigit = event.digit
+                lastToneAt = System.currentTimeMillis()
+                txDtmfDigits++
+                eventDigit = event.digit
+                Log.i(TAG, "DTMF from caller: '${event.digit}' -> $mode${if (dtmfMute) ", muted" else ""}")
+                listener?.onRtpStats("DTMF from caller: '${event.digit}' sent as $mode")
+                if (mode == DTMF_RFC4733) {
+                    eventTimestamp = txTimestamp
+                    eventDuration = 0
+                    eventFirst = true
+                } else {
+                    listener?.onDtmfDetected(event.digit)
+                }
+            }
+            is DtmfToneTracker.Event.End -> {
+                if (mode == DTMF_RFC4733) sendDtmfEvent(defaultRemoteInet, end = true)
+                eventDigit = null
+                return false
+            }
+            null -> {}
+        }
+        if (eventDigit == null) return false
+        if (mode == DTMF_RFC4733) sendDtmfEvent(defaultRemoteInet, end = false)
+        return dtmfMute
+    }
+
+    /**
+     * Send the next key the network reported, a frame at a time; true while
+     * one is going out.
+     *
+     * Such a key has already ended by the time it is reported and left no
+     * tone in the audio, so there is nothing to time and nothing to mute: it
+     * goes out as an event of fixed length alongside the audio, or as one SIP
+     * INFO.  Should a network ever deliver a key both ways, the one that
+     * comes second is dropped.
+     */
+    private fun relayNetworkDigit(mode: String, defaultRemoteInet: InetAddress): Boolean {
+        if (imsFramesLeft > 0) {
+            if (--imsFramesLeft == 0) {
+                sendDtmfEvent(defaultRemoteInet, end = true)
+                eventDigit = null
+                imsGapFrames = NETWORK_DIGIT_GAP_FRAMES
+            } else {
+                sendDtmfEvent(defaultRemoteInet, end = false)
+            }
+            return true
+        }
+        if (imsGapFrames > 0) { imsGapFrames--; return false }
+        if (eventDigit != null) return false            // a tone is being relayed
+        val digit = imsDigits.poll() ?: return false
+        val now = System.currentTimeMillis()
+        if (digit == lastToneDigit && now - lastToneAt < SAME_KEY_MS) return false
+        lastImsDigit = digit
+        lastImsAt = now
+        txDtmfDigits++
+        Log.i(TAG, "DTMF from caller: '$digit' (reported by the network) -> $mode")
+        listener?.onRtpStats("DTMF from caller: '$digit' (reported by the network) sent as $mode")
+        if (mode == DTMF_RFC4733) {
+            eventDigit = digit
+            eventTimestamp = txTimestamp
+            eventDuration = 0
+            eventFirst = true
+            imsFramesLeft = NETWORK_DIGIT_FRAMES
+            sendDtmfEvent(defaultRemoteInet, end = false)
+            return true
+        }
+        listener?.onDtmfDetected(digit)
+        imsGapFrames = NETWORK_DIGIT_GAP_FRAMES
+        return false
+    }
+
+    /**
+     * One RFC 4733 update for the digit in progress, or its three end
+     * packets.  Every packet of an event carries the timestamp of its start
+     * and the duration so far, in the event clock's units; the first has the
+     * marker bit; sequence numbers are the stream's own.
+     */
+    private fun sendDtmfEvent(defaultRemoteInet: InetAddress, end: Boolean) {
+        val code = Rfc4733.fromChar(eventDigit ?: return) ?: return
+        val destAddr = latchedAddr ?: defaultRemoteInet
+        val destPort = if (latchedAddr != null) latchedPort else remotePort
+        if (!end) eventDuration += 160 // 20 ms of the 8 kHz event clock
+        repeat(if (end) 3 else 1) {
+            val payload = Rfc4733.build(code, end, 10, eventDuration.coerceIn(1, 0xFFFF))
+            val packet = RtpPacket(telephoneEventTxPt, txSequence, eventTimestamp, txSsrc, payload, marker = eventFirst)
+            sendRtp(packet.encode(), destAddr, destPort)
+            txSequence = (txSequence + 1) and 0xFFFF
+            eventFirst = false
+        }
+    }
+
+    /**
+     * Test hook: write key presses into the captured audio, as if the caller
+     * had pressed them, two seconds into the call.  100 ms of tone and 100 ms
+     * of quiet per key.  Set through the debug_dtmf_inject preference; there
+     * is no other way to get a key press into an emulator's call audio.
+     */
+    private fun injectDebugTone(pcm: ByteArray, read: Int, digits: String) {
+        val n = debugFrame++ - 100
+        if (n < 0 || n / 10 >= digits.length || n % 10 >= 5) return
+        val samples = read / 2
+        val tone = DtmfTone.synth(digits[n / 10], captureRate, (n % 10) * samples, samples)
+        System.arraycopy(tone, 0, pcm, 0, read)
+        rawCaptureRms = pcmRms(pcm)
     }
 
     // ── Receive: RTP recv → jitter buffer ───────────────
@@ -2139,6 +2320,14 @@ class RtpSession(
                     else -> g722Decoder.decodeToBytes(encoded)
                 }
 
+                // See relayDtmf: note when the audio going to the caller is
+                // itself a DTMF tone, so its echo is not taken for a key press.
+                if (dtmfMode != DTMF_INBAND && profile.playbackLeaksIntoCapture) {
+                    val det = playbackToneDetector
+                        ?: DtmfFrameDetector(playbackRate).also { playbackToneDetector = it }
+                    if (det.detect(pcm) != null) playbackToneUntil = System.currentTimeMillis() + 150
+                }
+
                 // Fade-in after silence: prevents modem DSP AGC spike that
                 // causes distorted/harsh beginning of each agent phrase.
                 // 5ms ramp (40 samples @ 8kHz) is enough to smooth the onset.
@@ -2708,6 +2897,23 @@ class RtpSession(
     }
 
     companion object {
+        /** A key the network reports goes out as 100 ms of event, then 60 ms clear. */
+        private const val NETWORK_DIGIT_FRAMES = 5
+        private const val NETWORK_DIGIT_GAP_FRAMES = 3
+        /** The same key from both sources within this long is one key press. */
+        private const val SAME_KEY_MS = 1500L
+        const val DTMF_INBAND = "inband"
+        const val DTMF_RFC4733 = "rfc4733"
+        const val DTMF_INFO = "info"
+
+        /** How the caller's key presses reach the SIP side: left in the audio
+         *  ([DTMF_INBAND]), or detected and sent as RFC 4733 events or SIP INFO. */
+        @Volatile var dtmfMode: String = DTMF_INBAND
+        /** Silence the tone in the audio once a digit has been detected. */
+        @Volatile var dtmfMute: Boolean = false
+        /** Test hook, see [injectDebugTone]. */
+        @Volatile var debugDtmfInject: String? = null
+
         private const val TAG = "RtpSession"
 
         /** Per-thread wait in [stop] before the audio devices are released

@@ -53,6 +53,31 @@ routinely pick G.711 and every call ends up narrowband regardless of what both
 ends support.  Whatever is configured, the app still answers with a codec the
 remote actually offered rather than failing a call over a preference.
 
+## Caller Key Presses (DTMF)
+
+Keys the caller presses reach the phone in one of two ways: as tones in the
+call audio, or — on a VoLTE call — as digits the mobile network reports, with
+no tone at all.  Settings chooses what the gateway does with them:
+
+| Setting | What the SIP side gets |
+|---|---|
+| In-band *(default)* | the tones, in the audio, untouched |
+| RFC 4733 | `telephone-event` packets in the RTP stream (Asterisk `dtmf_mode=rfc4733`) |
+| SIP INFO | an `application/dtmf-relay` INFO per key (Asterisk `dtmf_mode=info`) |
+
+For the last two the gateway finds the tones itself, at whatever sample rate
+the call audio has, which is more dependable than leaving a PBX to pick them
+out of wideband audio.  A key counts after 40 ms of tone.  Nothing is
+delayed to do this, so those first 40 ms always go out as audio; **Mute the
+tone once detected** silences the remainder.
+
+Digits the network reports are picked up as well, when the phone is rooted.
+Android does not hand them to a dialer app, but its telephony code logs each
+one (`ImsPhoneCallTracker: onCallSessionDtmfReceived digit=5`), and the
+gateway follows that log during a call.  Each is sent on as a 100 ms event
+or one INFO, about a quarter of a second after the key was pressed.  With
+**In-band** selected these keys are lost, because there is no tone to pass on.
+
 ## Supported Devices
 
 | Device | SoC | Agent → caller | Caller → agent | Status |

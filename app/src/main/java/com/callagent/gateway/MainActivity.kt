@@ -14,6 +14,7 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.widget.RadioGroup
 import android.widget.SeekBar
 import android.media.AudioRecord
 import android.media.MediaRecorder
@@ -49,7 +50,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.RadioButton
-import android.widget.RadioGroup
 import android.widget.PopupMenu
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -649,6 +649,14 @@ class MainActivity : AppCompatActivity() {
                 else -> R.id.rbCodecG722
             }
         ).isChecked = true
+        findViewById<RadioGroup>(R.id.rgCfgDtmf).check(
+            when (prefs.getString("dtmf_mode", "inband")) {
+                "rfc4733" -> R.id.rbDtmfRfc4733
+                "info" -> R.id.rbDtmfInfo
+                else -> R.id.rbDtmfInband
+            }
+        )
+        findViewById<CheckBox>(R.id.cbCfgDtmfMute).isChecked = prefs.getBoolean("dtmf_mute", false)
 
         // -3..+3 as a 0..6 slider, so 0 sits in the middle.
         val agentVol = findViewById<SeekBar>(R.id.sbCfgAgentVolume)
@@ -744,6 +752,12 @@ class MainActivity : AppCompatActivity() {
             .putBoolean("srtp_enabled", srtp)
             .putString("codec", codec)
             .putInt("agent_vol_step", agentVolStep)
+            .putString("dtmf_mode", when (findViewById<RadioGroup>(R.id.rgCfgDtmf).checkedRadioButtonId) {
+                R.id.rbDtmfRfc4733 -> "rfc4733"
+                R.id.rbDtmfInfo -> "info"
+                else -> "inband"
+            })
+            .putBoolean("dtmf_mute", findViewById<CheckBox>(R.id.cbCfgDtmfMute).isChecked)
             .apply()
         appendLog(
             "Config saved: $user@$server:$port (own=${own.ifEmpty { "auto" }}, " +

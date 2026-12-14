@@ -517,6 +517,22 @@ class GatewayService : Service() {
     }
 
     /**
+     * Put the saved DTMF settings where the RTP code reads them.  Called at
+     * start-up and again on every settings save; a change applies from the
+     * next captured frame on.
+     */
+    private fun applyDtmfPrefs(prefs: android.content.SharedPreferences) {
+        com.callagent.gateway.rtp.RtpSession.dtmfMode =
+            prefs.getString("dtmf_mode", com.callagent.gateway.rtp.RtpSession.DTMF_INBAND)
+                ?: com.callagent.gateway.rtp.RtpSession.DTMF_INBAND
+        com.callagent.gateway.rtp.RtpSession.dtmfMute = prefs.getBoolean("dtmf_mute", false)
+        com.callagent.gateway.rtp.RtpSession.debugDtmfInject =
+            prefs.getString("debug_dtmf_inject", null)?.takeIf { it.isNotEmpty() }
+        broadcastLog("Caller DTMF: " + com.callagent.gateway.rtp.RtpSession.dtmfMode +
+            if (com.callagent.gateway.rtp.RtpSession.dtmfMute) ", muted once detected" else "")
+    }
+
+    /**
      * Re-read the saved configuration and rebuild the SIP client with it.
      *
      * ACTION_RECONNECT deliberately only asks the *existing* client to
@@ -546,6 +562,7 @@ class GatewayService : Service() {
             applyNotificationVisibility()
             silenceDefaultSmsApp()
         }
+        applyDtmfPrefs(prefs)
         cfgServer = prefs.getString("server", "") ?: ""
         cfgPort = prefs.getInt("port", 5060)
         cfgUser = prefs.getString("user", "") ?: ""
@@ -1165,6 +1182,9 @@ class GatewayService : Service() {
         // rather than waiting for the next call.
         com.callagent.gateway.gsm.GsmCallManager.agentVolumeStep =
             prefs.getInt("agent_vol_step", 0)
+
+        // What to do with keys the caller presses.
+        applyDtmfPrefs(prefs)
 
         cfgServer = server
         cfgPort = port

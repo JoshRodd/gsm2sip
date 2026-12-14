@@ -593,6 +593,53 @@
                             android:textColor="@color/text_hint"
                             android:paddingTop="6dp" />
 
+                        <TextView style="@style/CfgLabel" android:text="Caller Key Presses (DTMF)" />
+
+                        <RadioGroup
+                            android:id="@+id/rgCfgDtmf"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:layout_marginTop="4dp">
+                            <RadioButton
+                                android:id="@+id/rbDtmfInband"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="In-band — leave the tones in the audio (default)"
+                                android:buttonTint="@color/accent"
+                                android:textColor="@color/text_label" />
+                            <RadioButton
+                                android:id="@+id/rbDtmfRfc4733"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="RFC 4733 — detect and send as telephone-event"
+                                android:buttonTint="@color/accent"
+                                android:textColor="@color/text_label" />
+                            <RadioButton
+                                android:id="@+id/rbDtmfInfo"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="SIP INFO — detect and send as INFO messages"
+                                android:buttonTint="@color/accent"
+                                android:textColor="@color/text_label" />
+                        </RadioGroup>
+
+                        <CheckBox
+                            android:id="@+id/cbCfgDtmfMute"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Mute the tone once detected"
+                            android:buttonTint="@color/accent"
+                            android:textColor="@color/text_label" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="Keys the caller presses arrive as tones in the call audio. Detecting them here works at any sample rate and suits a PBX set to rfc4733 or info. Detection takes about 40 ms, so the start of each tone is always heard; muting silences the rest. No audio is delayed."
+                            android:textSize="12sp"
+                            android:textColor="@color/text_hint"
+                            android:paddingTop="6dp" />
+
                         <TextView style="@style/CfgLabel" android:text="Agent Volume" />
 
                         <LinearLayout
